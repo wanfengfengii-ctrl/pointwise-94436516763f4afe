@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from cuts.segments import Segment
+from cuts.segments import Reel
 
 
 @dataclass(frozen=True)
@@ -8,17 +8,25 @@ class Placement:
     ordinal: int
     start: int
     end: int
-    segment: Segment
+    reel: Reel
 
 
-def place_segments(segments):
+def place_reels(reels):
     placements = []
     position = 0
-    for ordinal, segment in enumerate(segments):
-        end = position + segment.length
-        placements.append(Placement(ordinal, position, end, segment))
+    for ordinal, reel in enumerate(reels):
+        end = position + reel.length
+        placements.append(Placement(ordinal, position, end, reel))
         position = end
     return tuple(placements), position
+
+
+def placement_at(placements, position):
+    """Return the placement containing a global output position."""
+    for placement in placements:
+        if placement.start <= position < placement.end:
+            return placement
+    raise IndexError('position is outside the timeline')
 
 
 def iter_intersections(placements, start, end):

@@ -2,6 +2,7 @@ from urllib.parse import parse_qs
 
 from cuts.revisions import RevisionStore
 from http_support import Problem
+from render.blocks import BlockUnavailable
 
 
 def _endpoint(query, name, default):
@@ -27,5 +28,8 @@ def get_preview(connection, renderer, revision_id, raw_query):
     end = _endpoint(query, 'end', revision.total_frames)
     if not 0 <= start <= end <= revision.total_frames:
         raise Problem(400, 'output window is outside the revision')
-    samples = renderer.render_strict(revision, start, end)
-    return {'revision_id': revision.revision_id, 'window': [start, end], 'samples': samples}
+    try:
+        samples = renderer.render_strict(revision, start, end)
+    except BlockUnavailable as error:
+        raise error
+    return {'revision_id': revision.revision_id, 'window': [start, end], 'samples': list(samples)}

@@ -1,6 +1,6 @@
 from dataclasses import dataclass, replace
 
-from auditions.progress import merge_heard
+from auditions.progress import merge_heard, merge_windows, remove_window
 from auditions.sessions import AuditionSession, AuditionStore, UnknownAudition
 from cuts.revisions import RevisionStore
 from workspace import transaction
@@ -12,6 +12,7 @@ class TransportResult:
     start: int
     end: int
     samples: tuple[int, ...]
+    padded_window: tuple[tuple[int, int], ...]
 
 
 class InvalidTransport(ValueError):
@@ -25,15 +26,32 @@ def _advance(connection, renderer, session, frames):
     end = min(start + frames, session.total_frames)
     revision = RevisionStore(connection).get(session.revision_id)
     samples = []
-    heard = []
+    real_ranges = []
+    fresh_padded = []
     for block in renderer.iter_window(revision, start, end):
-        if block.samples is None:
-            samples.extend([0] * (block.end - block.start))
+        samples.extend(block.samples)
+        if block.padded:
+            fresh_padded.append((block.padded[0], block.padded[-1] + 1))
+            if block.padded[0] > block.start:
+                real_ranges.append((block.start, block.padded[0]))
+            if block.padded[-1] + 1 < block.end:
+                real_ranges.append((block.padded[-1] + 1, block.end))
         else:
-            samples.extend(block.samples)
-            heard.append((block.start, block.end))
-    updated = replace(session, position=end, paused=False, heard=merge_heard(session.heard, heard))
-    return TransportResult(updated, start, end, tuple(samples))
+            real_ranges.append((block.start, block.end))
+
+    # A later backfill clears the earlier zero-filled section first; only then
+    # can those frames count as heard.
+    padded = merge_windows(session.padded, fresh_padded)
+    for real_start, real_end in real_ranges:
+        padded = remove_window(padded, real_start, real_end)
+    heard_merged = merge_heard(session.heard, tuple(real_ranges))
+    heard = tuple(
+        (s, e) for s, e in heard_merged if all(e <= ps or s >= pe for ps, pe in padded)
+    )
+    updated = replace(
+        session, position=end, paused=False, heard=heard, padded=padded,
+    )
+    return TransportResult(updated, start, end, tuple(samples), tuple(fresh_padded))
 
 
 def apply_transport(connection, renderer, audition_id, body):
@@ -50,10 +68,12 @@ def apply_transport(connection, renderer, audition_id, body):
             position = body['position']
             if type(position) is not int or not 0 <= position <= session.total_frames:
                 raise InvalidTransport('position is outside the revision')
-            result = TransportResult(replace(session, position=position), position, position, ())
+            result = TransportResult(
+                replace(session, position=position), position, position, (), ()
+            )
         elif operation == 'pause' and body.keys() == {'op'}:
             position = session.position
-            result = TransportResult(replace(session, paused=True), position, position, ())
+            result = TransportResult(replace(session, paused=True), position, position, (), ())
         else:
             raise InvalidTransport('invalid transport operation or fields')
         store.save_transport(result.session)

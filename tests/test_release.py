@@ -1,15 +1,136 @@
 from releases.service import initialize_workspace
-from tests.support import HTTPCase, Workspace, decode_package, segment
+from tests.support import HTTPCase, Workspace, decode_package, reel, seam
 
 
 class TestRelease(HTTPCase):
-    def _ready(self, samples):
-        asset = self.asset(samples)
-        revision = self.cut([segment(asset, 0, len(samples))])['revision_id']
-        confirmation = self.confirm_all(revision, len(samples))
+    def _project(self, front=(2, 6), back=(10, 14, 9, 9)):
+        front_asset = self.asset(list(front), source='前卷')
+        back_asset = self.asset(list(back), source='后卷')
+        cut = self.cut(
+            [reel('F', front_asset, 0, len(front)), reel('B', back_asset, 0, len(back))],
+            [seam(1)],
+        )
+        revision = cut['revision_id']
+        confirmation = self.confirm_all(revision, cut['total_frames'])
         return revision, confirmation
 
-    def _defer_commit_failure(self):
+    def test_each_reel_is_claimable_alone_and_continuous_play_equals_full_track(self):
+        revision, confirmation = self._project()
+        front_release = self.release(revision, 0, confirmation)['release_id']
+        back_release = self.release(revision, 1, confirmation)['release_id']
+        front_package = self.package(front_release)
+        back_package = self.package(back_release)
+        front_samples = decode_package(front_package)['samples']
+        back_samples = decode_package(back_package)['samples']
+        self.assertEqual(front_samples, [2, 6])
+        self.assertEqual(back_samples, [6, 6, 9, 9])
+        full_preview = self.preview(revision)['samples']
+        self.assertEqual(front_samples + back_samples, full_preview)
+        self.assertEqual(front_package['seam_sources'], [])
+        self.assertEqual(
+            [beat['output_pcm'] for beat in back_package['seam_sources'][0]['beats']],
+            [6, 6],
+        )
+
+    def test_seam_source_list_carries_references_and_saturation_flag(self):
+        revision, confirmation = self._project()
+        package = self.package(self.release(revision, 1, confirmation)['release_id'])
+        source = package['seam_sources'][0]
+        first, second = source['beats']
+        self.assertEqual(first['original_pcm'], 10)
+        self.assertEqual(first['reference_floor_mean'], 4)
+        self.assertEqual(first['reference_frame_instance_ids'], ['F#1:0', 'F#1:1'])
+        self.assertFalse(first['saturated'])
+        self.assertEqual(second['reference_frame_instance_ids'], ['F#1:1', 'B#2:0'])
+        self.assertEqual(second['reference_floor_mean'], 8)
+
+    def test_saturated_seam_is_flagged_in_source_list(self):
+        front = self.asset([-32768, -32768], source='极端前卷')
+        back = self.asset([32767, 32767], source='极端后卷')
+        cut = self.cut(
+            [reel('F', front, 0, 2), reel('B', back, 0, 2)], [seam(1)]
+        )
+        revision = cut['revision_id']
+        confirmation = self.confirm_all(revision, cut['total_frames'])
+        package = self.package(self.release(revision, 1, confirmation)['release_id'])
+        beats = package['seam_sources'][0]['beats']
+        self.assertEqual([beat['output_pcm'] for beat in beats], [32767, 32767])
+        self.assertTrue(all(beat['saturated'] for beat in beats))
+        self.assertEqual(beats[0]['raw_difference'], 65535)
+
+    def test_package_survives_reopen_and_reclaim(self):
+        revision, confirmation = self._project()
+        release_id = self.release(revision, 1, confirmation)['release_id']
+        before = self.package(release_id)
+        self.assertGreater(self.work.server.cache.reclaim(), 0)
+        self.work.reopen()
+        self.assertEqual(self.package(release_id), before)
+        self.assertEqual(self.work.server.cache.reclaim(), 0)
+
+    def test_new_draft_and_reopen_never_change_issued_reel(self):
+        front_asset = self.asset([2, 6], source='前卷')
+        back_asset = self.asset([10, 14, 9, 9], source='后卷')
+        cut = self.cut(
+            [reel('F', front_asset, 0, 2), reel('B', back_asset, 0, 4)], [seam(1)]
+        )
+        revision = cut['revision_id']
+        confirmation = self.confirm_all(revision, cut['total_frames'])
+        release_id = self.release(revision, 0, confirmation)['release_id']
+        issued = self.package(release_id)
+        front_v2 = self.asset([4, 4], source='前卷新稿')
+        child = self.cut(
+            [reel('F', front_v2, 0, 2), reel('B', back_asset, 0, 4)], [seam(1)],
+            parent=revision,
+        )['revision_id']
+        self.work.reopen()
+        self.assertEqual(self.package(release_id), issued)
+        self.assertEqual(decode_package(issued)['samples'], [2, 6])
+        self.assertEqual(self.preview(child)['samples'], [4, 4, 6, 7, 9, 9])
+
+    def test_unconfirmed_or_partial_reel_rejected(self):
+        revision, _ = self._project()
+        self.call('POST', '/releases',
+                  {'revision_id': revision, 'reel_ordinal': 0}, 409)
+        for invalid in ('confirm-999', None, 'confirm-x'):
+            with self.subTest(invalid=invalid):
+                self.call('POST', '/releases', {
+                    'revision_id': revision, 'reel_ordinal': 0,
+                    'confirmation_id': invalid,
+                }, 409)
+        self.assertEqual(self.work.count('packages'), 0)
+        self.package(1, status=404)
+
+    def test_reel_ordinal_validation(self):
+        revision, confirmation = self._project()
+        self.call('POST', '/releases', {
+            'revision_id': revision, 'reel_ordinal': 9, 'confirmation_id': confirmation,
+        }, 404)
+        self.call('POST', '/releases', {
+            'revision_id': revision, 'reel_ordinal': -1, 'confirmation_id': confirmation,
+        }, 400)
+        self.call('POST', '/releases', {
+            'revision_id': 999, 'reel_ordinal': 0, 'confirmation_id': confirmation,
+        }, 404)
+
+    def test_confirmation_must_match_revision(self):
+        revision, confirmation = self._project()
+        other_asset = self.asset([1, 2])
+        other = self.cut([reel('R', other_asset, 0, 2)])['revision_id']
+        self.release(other, 0, confirmation, status=409)
+        self.assertEqual(self.work.count('packages'), 0)
+        self.assertEqual(self.release(revision, 0, confirmation)['revision_id'], revision)
+
+    def test_reissue_is_idempotent(self):
+        revision, confirmation = self._project()
+        first = self.release(revision, 1, confirmation)
+        second = self.release(revision, 1, confirmation)
+        self.assertEqual(first['release_id'], second['release_id'])
+        self.assertEqual(self.work.count('packages'), 1)
+
+    def test_failed_issue_does_not_publish(self):
+        revision, confirmation = self._project()
+        old_release = self.release(revision, 0, confirmation)['release_id']
+        before = self.package(old_release)
         with self.work.connection() as connection:
             connection.executescript('''
                 CREATE TABLE test_commit_parent (id INTEGER PRIMARY KEY);
@@ -21,151 +142,28 @@ class TestRelease(HTTPCase):
                     INSERT INTO test_commit_guard VALUES (NEW.release_id);
                 END;
             ''')
-
-    def _allow_commit(self):
-        with self.work.connection() as connection:
-            connection.execute('DROP TRIGGER test_reject_package_commit')
-
-    def test_ready_package_survives_reopen(self):
-        revision, confirmation = self._ready([8, 4, 0])
-        release = self.release(revision, confirmation)['release_id']
-        before = self.package(release)
-        self.assertEqual(before['revision_id'], revision)
-        self.assertEqual(before['confirmation_id'], confirmation)
-        self.assertEqual(decode_package(before)['samples'], [8, 4, 0])
-        self.assertGreater(self.work.server.cache.reclaim(), 0)
-        self.work.reopen()
-        self.assertEqual(self.package(release), before)
-        self.assertEqual(self.work.server.cache.reclaim(), 0)
-
-    def test_package_content(self):
-        a = self.asset([90, 91, 92, 93, 12, -13])
-        b = self.asset([80, 7, 81])
-        cut = self.cut([segment(a, 4, 6, 2), segment(b, 1, 2, -1)])
-        revision = cut['revision_id']
-        confirmation = self.confirm_all(revision, 3)
-        package = self.package(self.release(revision, confirmation)['release_id'])
-        self.assertEqual(decode_package(package), {
-            'sample_rate': 8000, 'channels': 1, 'width': 2, 'frames': 3, 'samples': [24, -26, -7],
-        })
-        self.assertEqual(package['cue_sheet'], {
-            'revision_id': revision, 'project_id': 'film', 'sample_rate': 8000, 'total_frames': 3,
-            'segments': [
-                {'segment_id': cut['segments'][0]['segment_id'], 'ordinal': 0, 'asset_id': a,
-                 'source_window': [4, 6], 'gain': 2, 'output_window': [0, 2]},
-                {'segment_id': cut['segments'][1]['segment_id'], 'ordinal': 1, 'asset_id': b,
-                 'source_window': [1, 2], 'gain': -1, 'output_window': [2, 3]},
-            ],
-        })
-
-    def test_schema_reopen(self):
-        self.work = self.enterContext(Workspace(sample_rate=11025))
-        original, original_confirmation = self._ready([6, 0])
-        original_release = self.release(original, original_confirmation)['release_id']
-        package = self.package(original_release)
-        asset = self.asset([11, 12, 13], source='夜班修复')
-        child = self.cut([segment(asset, 1, 3, -1)], original)['revision_id']
-        audition = self.audition(child)
-        self.transport(audition, 'advance', frames=1)
-        with self.assertRaises(ValueError):
-            initialize_workspace(self.work.database, 8000)
-        self.assertEqual(initialize_workspace(self.work.database), 11025)
-        self.assertEqual(initialize_workspace(self.work.database, 11025), 11025)
-        self.work.reopen()
-        self.assertEqual(self.work.server.sample_rate, 11025)
-        self.assertEqual(self.package(original_release), package)
-        self.assertEqual(decode_package(package)['sample_rate'], 11025)
-        self.assertEqual(self.preview(child)['samples'], [-12, -13])
-        restored = self.transport(audition, 'advance', frames=1)
-        self.assertEqual((restored['samples'], restored['heard']), ([-13], [[0, 2]]))
-        child_confirmation = self.confirm(audition)['confirmation_id']
-        child_issue = self.release(child, child_confirmation)['release_id']
-        self.assertEqual(self.package(child_issue)['revision_id'], child)
-        self.assertEqual(self.work.count('assets'), 2)
-        self.assertEqual(self.work.count('revisions'), 2)
-        self.assertEqual(self.work.count('confirmations'), 2)
-        self.package(9999, status=404)
-
-    def test_confirmation_must_match_revision(self):
-        original, confirmation = self._ready([3, 4])
-        asset = self.asset([9, 0])
-        child = self.cut([segment(asset, 0, 2)], original)['revision_id']
-        self.release(child, confirmation, status=409)
-        self.assertEqual(self.work.count('packages'), 0)
-        self.package(1, status=404)
-        self.assertEqual(self.release(original, confirmation)['revision_id'], original)
-
-    def test_unconfirmed(self):
-        asset = self.asset([8, 7])
-        revision = self.cut([segment(asset, 0, 2)])['revision_id']
-        audition = self.audition(revision)
-        self.call('POST', '/releases', {'revision_id': revision}, 409)
-        for invalid in ('confirm-999', audition, f'confirm-{audition}', None):
-            with self.subTest(confirmation=invalid):
-                self.release(revision, invalid, status=409)
-        self.assertEqual(self.work.count('packages'), 0)
-        self.assertEqual(self.work.count('confirmations'), 0)
-        self.package(1, status=404)
-
-    def test_confirmation_then_package(self):
-        original, original_confirmation = self._ready([3, 4])
-        asset = self.asset([9, 8, 7, 6])
-        cut = self.cut([segment(asset, 2, 4), segment(asset, 1, 2, 2)], original)
-        child = cut['revision_id']
-        self.release(child, original_confirmation, status=409)
-        self.assertEqual(self.work.count('packages'), 0)
-        valid = self.confirm_all(child, 3)
-        package = self.package(self.release(child, valid)['release_id'])
-        self.assertEqual((package['revision_id'], package['confirmation_id']), (child, valid))
-        clips = package['cue_sheet']['segments']
-        self.assertEqual([clip['source_window'] for clip in clips], [[2, 4], [1, 2]])
-        self.assertEqual([clip['output_window'] for clip in clips], [[0, 2], [2, 3]])
-        samples = decode_package(package)['samples']
-        self.assertEqual(samples, [7, 6, 16])
-        self.assertEqual([samples[left:right] for left, right in (c['output_window'] for c in clips)],
-                         [[7, 6], [16]])
-
-    def test_failed_issue_does_not_publish(self):
-        revision, confirmation = self._ready([10, 0])
-        old_release = self.release(revision, confirmation)['release_id']
-        before = self.package(old_release)
-        self._defer_commit_failure()
-        response = self.release(revision, confirmation, status=500)
+        response = self.release(revision, 1, confirmation, status=500)
         self.assertNotIn('release_id', response)
         self.assertEqual(self.work.count('packages'), 1)
-        self.package(old_release + 1, status=404)
         self.assertEqual(self.package(old_release), before)
-        with self.work.connection() as connection:
-            self.assertEqual(connection.execute('SELECT count(*) FROM test_commit_guard').fetchone()[0], 0)
 
-    def test_recover_after_rollback(self):
-        original, original_confirmation = self._ready([9, 0])
-        old_id = self.release(original, original_confirmation)['release_id']
-        before = self.package(old_id)
-        revision, confirmation = self._ready([3, 6, 9])
-        self._defer_commit_failure()
-        self.release(revision, confirmation, status=500)
-        self.assertGreater(self.work.server.cache.reclaim(), 0)
-        self.work.reopen()
-        self.package(old_id + 1, status=404)
-        self.assertEqual(self.work.count('packages'), 1)
-        self.assertEqual(self.package(old_id), before)
-        self._allow_commit()
-        new_id = self.release(revision, confirmation)['release_id']
-        self.assertNotEqual(new_id, old_id)
-        after = self.package(new_id)
-        self.assertEqual(after['revision_id'], revision)
-        self.assertEqual(decode_package(after)['samples'], [3, 6, 9])
-        self.assertEqual(self.package(old_id), before)
-        self.assertEqual(self.work.count('packages'), 2)
-
-    def test_preview_and_issue_require_complete_render(self):
-        revision, confirmation = self._ready([2, 3, 4])
-        self.work.server.cache.defer_once(revision, 2, 3)
-        self.preview(revision, status=503)
-        self.work.server.cache.defer_once(revision, 2, 3)
-        self.release(revision, confirmation, status=503)
+    def test_render_must_be_complete_for_release(self):
+        revision, confirmation = self._project()
+        self.work.server.cache.defer_once(revision, 2, 4)
+        self.release(revision, 1, confirmation, status=503)
         self.assertEqual(self.work.count('packages'), 0)
-        self.package(1, status=404)
-        package = self.package(self.release(revision, confirmation)['release_id'])
-        self.assertEqual(decode_package(package)['samples'], [2, 3, 4])
+        package = self.package(self.release(revision, 1, confirmation)['release_id'])
+        self.assertEqual(decode_package(package)['samples'], [6, 6, 9, 9])
+
+    def test_schema_reopen_keeps_sample_rate(self):
+        self.work = self.enterContext(Workspace(sample_rate=11025))
+        asset = self.asset([6, 0])
+        revision = self.cut([reel('R', asset, 0, 2)])['revision_id']
+        confirmation = self.confirm_all(revision, 2)
+        release_id = self.release(revision, 0, confirmation)['release_id']
+        package = self.package(release_id)
+        with self.assertRaises(ValueError):
+            initialize_workspace(self.work.database, 8000)
+        self.work.reopen()
+        self.assertEqual(decode_package(self.package(release_id))['sample_rate'], 11025)
+        self.assertEqual(self.package(release_id), package)

@@ -4,11 +4,11 @@ import http.client
 import io
 import json
 from pathlib import Path
-import struct
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 import wave
+import struct
 
 from releases.service import build_server
 from workspace import connect
@@ -21,7 +21,7 @@ class Workspace:
         self.server = None
 
     def __enter__(self):
-        self.directory = TemporaryDirectory(prefix='restoration-')
+        self.directory = TemporaryDirectory(prefix='reel-restoration-')
         self.database = Path(self.directory.name) / 'workspace.sqlite'
         try:
             self.start(self.sample_rate)
@@ -65,14 +65,20 @@ class Workspace:
         return closing(connect(self.database))
 
     def count(self, table):
-        if table not in {'assets', 'revisions', 'segments', 'auditions', 'confirmations', 'packages'}:
+        allowed = {'assets', 'revisions', 'reels', 'seam_marks', 'auditions',
+                   'confirmations', 'packages'}
+        if table not in allowed:
             raise ValueError('unknown workspace table')
         with self.connection() as connection:
             return connection.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
 
 
-def segment(asset_id, start, end, gain=1):
-    return {'asset_id': asset_id, 'start': start, 'end': end, 'gain': gain}
+def reel(reel_code, asset_id, start, end):
+    return {'reel_code': reel_code, 'asset_id': asset_id, 'start': start, 'end': end}
+
+
+def seam(boundary):
+    return {'boundary': boundary}
 
 
 def decode_package(package):
@@ -102,20 +108,29 @@ class HTTPCase(unittest.TestCase):
             'source': source, 'sample_rate': self.work.sample_rate, 'samples': samples,
         }, 201)['asset_id']
 
-    def cut(self, segments, parent=None, project='film'):
-        return self.call('POST', '/cuts', {
-            'project_id': project, 'parent_revision_id': parent, 'segments': segments,
-        }, 201)
+    def cut(self, reels, seams=None, parent=None, project='film'):
+        body = {'project_id': project, 'reels': reels}
+        if seams is not None:
+            body['seams'] = seams
+        if parent is not None:
+            body['parent_revision_id'] = parent
+        return self.call('POST', '/cuts', body, 201)
 
     def preview(self, revision_id, query='', status=200):
         return self.call('GET', f'/cuts/{revision_id}/preview{query}', status=status)
 
-    def audition(self, revision_id):
-        response = self.call('POST', '/auditions', {'revision_id': revision_id}, 201)
-        self.assertEqual(response['revision_id'], revision_id)
-        self.assertEqual(response['position'], 0)
-        self.assertEqual(response['heard'], [])
-        return response['audition_id']
+    def seams(self, revision_id, status=200):
+        return self.call('GET', f'/cuts/{revision_id}/seams', status=status)
+
+    def audition(self, revision_id, compare=None, status=201):
+        body = {'revision_id': revision_id}
+        if compare is not None:
+            body['compare_revision_id'] = compare
+        response = self.call('POST', '/auditions', body, status)
+        if status == 201:
+            self.assertEqual(response['revision_id'], revision_id)
+            self.assertEqual(response['position'], 0)
+        return response
 
     def transport(self, audition_id, op, status=200, **fields):
         return self.call('POST', f'/auditions/{audition_id}/transport', {'op': op, **fields}, status)
@@ -123,15 +138,17 @@ class HTTPCase(unittest.TestCase):
     def confirm(self, audition_id, status=200):
         return self.call('POST', f'/auditions/{audition_id}/confirm', {}, status)
 
-    def confirm_all(self, revision_id, frames):
-        audition_id = self.audition(revision_id)
+    def confirm_all(self, revision_id, frames, compare=None):
+        response = self.audition(revision_id, compare)
+        audition_id = response['audition_id']
         result = self.transport(audition_id, 'advance', frames=frames)
         self.assertEqual(result['pending'], [])
         return self.confirm(audition_id)['confirmation_id']
 
-    def release(self, revision_id, confirmation_id, status=201):
+    def release(self, revision_id, reel_ordinal, confirmation_id, status=201):
         return self.call('POST', '/releases', {
-            'revision_id': revision_id, 'confirmation_id': confirmation_id,
+            'revision_id': revision_id, 'reel_ordinal': reel_ordinal,
+            'confirmation_id': confirmation_id,
         }, status)
 
     def package(self, release_id, status=200):

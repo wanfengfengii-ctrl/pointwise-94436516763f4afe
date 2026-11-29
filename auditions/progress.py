@@ -1,4 +1,4 @@
-def merge_heard(existing, fresh):
+def merge_windows(existing, fresh):
     merged = []
     for start, end in sorted((*existing, *fresh)):
         if start == end:
@@ -9,6 +9,24 @@ def merge_heard(existing, fresh):
         else:
             merged.append((start, end))
     return tuple(merged)
+
+
+def merge_heard(existing, fresh):
+    return merge_windows(existing, fresh)
+
+
+def remove_window(windows, removed_start, removed_end):
+    """Drop every position of a closed window from the merged ranges."""
+    result = []
+    for start, end in windows:
+        if end <= removed_start or start >= removed_end:
+            result.append((start, end))
+            continue
+        if start < removed_start:
+            result.append((start, removed_start))
+        if end > removed_end:
+            result.append((removed_end, end))
+    return tuple(result)
 
 
 def covers_whole_revision(heard, total_frames):

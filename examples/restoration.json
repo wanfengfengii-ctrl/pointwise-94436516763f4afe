@@ -1,12 +1,20 @@
 {
-  "project_id": "matinee-restoration",
-  "asset": {
-    "source": "市电影资料馆片库，早场正片卷一",
-    "sample_rate": 8000,
-    "samples": [13, 20000, -20000, 0, 6]
+  "project_id": "archive-adjacent-reels",
+  "sample_rate": 8000,
+  "front_v1": {
+    "reel_code": "F",
+    "source": "资料馆前卷（接缝前两拍 2,6）",
+    "samples": [1, 1, 2, 6]
   },
-  "segments": [
-    {"start": 1, "end": 4, "gain": 2},
-    {"start": 4, "end": 5, "gain": 1}
-  ]
+  "front_v2": {
+    "reel_code": "F",
+    "source": "剪辑另冻新稿：前末替换为 4,4",
+    "samples": [1, 1, 4, 4]
+  },
+  "back": {
+    "reel_code": "B",
+    "source": "资料馆后卷（可单独领取）",
+    "samples": [10, 14, 9, 9]
+  },
+  "seams": [{"boundary": 1}]
 }

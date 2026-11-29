@@ -38,17 +38,21 @@ class ConfirmationStore:
             confirmation_id = f'confirm-{audition_id}'
             confirmation = self.get(confirmation_id)
             if confirmation is None:
+                if audition.padded:
+                    raise InsufficientCoverage('zero-filled trial frames still await backfill')
                 if not covers_whole_revision(audition.heard, audition.total_frames):
                     raise InsufficientCoverage('audition has unheard frames')
                 self.connection.execute('''
-                    INSERT INTO confirmations(confirmation_id, audition_id, revision_id) VALUES (?, ?, ?)
+                    INSERT INTO confirmations(confirmation_id, audition_id, revision_id)
+                    VALUES (?, ?, ?)
                 ''', (confirmation_id, audition_id, audition.revision_id))
                 confirmation = Confirmation(confirmation_id, audition_id, audition.revision_id)
         return confirmation
 
     def get(self, confirmation_id):
         row = self.connection.execute('''
-            SELECT confirmation_id, audition_id, revision_id FROM confirmations WHERE confirmation_id = ?
+            SELECT confirmation_id, audition_id, revision_id FROM confirmations
+            WHERE confirmation_id = ?
         ''', (confirmation_id,)).fetchone()
         if row is None:
             return None

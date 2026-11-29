@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from auditions.confirmations import ConfirmationStore
 from auditions.http import post_audition, post_confirmation, post_transport
 from auditions.sessions import AuditionStore
-from cuts.http import post_cut
+from cuts.http import get_seams, post_cut
 from cuts.revisions import RevisionStore
 from http_support import Problem, path_id, read_object
 from releases.http import get_release, post_release
@@ -68,6 +68,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if method == 'GET':
             if len(parts) == 3 and parts[0] == 'cuts' and parts[2] == 'preview':
                 return 200, get_preview(connection, self._renderer(connection), path_id(parts[1]), path.query)
+            if len(parts) == 3 and parts[0] == 'cuts' and parts[2] == 'seams':
+                return 200, get_seams(connection, path_id(parts[1]))
             if len(parts) == 2 and parts[0] == 'releases':
                 return 200, get_release(connection, path_id(parts[1]))
             raise Problem(404, 'unknown endpoint')
@@ -78,7 +80,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if parts == ['cuts']:
             return 201, post_cut(connection, body)
         if parts == ['auditions']:
-            return 201, post_audition(connection, body)
+            return 201, post_audition(connection, self._renderer(connection), self.server.block_frames, body)
         if parts == ['releases']:
             return 201, post_release(connection, self._renderer(connection), self.server.sample_rate, body)
         if len(parts) == 3 and parts[0] == 'auditions':
